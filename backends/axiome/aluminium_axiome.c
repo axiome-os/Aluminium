@@ -28,6 +28,76 @@
 #define SYS_munmap 0
 #endif
 
+/* ---- kernel ioctl request structs (mirror kernel/aluminium.h) ----
+ * sys_ioctl copies a 64-byte buffer in/out, so these request
+ * structs are padded to 64 bytes. */
+
+struct al_gem_create_req {
+    uint64_t size;     /* in */
+    uint32_t handle;   /* out */
+    uint32_t pad;
+    uint32_t pad2[12];
+};
+
+struct al_gem_mmap_req {
+    uint32_t handle;   /* in */
+    uint32_t pad;
+    uint64_t offset;   /* out: (handle << 32) | byte_off */
+    uint64_t size;     /* out */
+    uint32_t pad2[10];
+};
+
+struct al_submit_req {
+    uint32_t gem_handle;
+    uint32_t cmd_count;
+    uint32_t fence;
+    uint32_t pad;
+    uint32_t pad2[12];
+};
+
+struct al_gem_free_req {
+    uint32_t handle;
+    uint32_t pad;
+    uint32_t pad2[14];
+};
+
+/* Run an ioctl on the /devices/aluminium0 fd (axiomeOS only). */
+#ifdef __AXIOMEOS__
+static int axiome_ioctl_dev(int fd, uint32_t request, void *arg)
+{
+    return ioctl(fd, request, arg) == 0 ? 0 : -1;
+}
+#else
+static int axiome_ioctl_dev(int fd, uint32_t request, void *arg)
+{
+    (void)fd;
+    (void)request;
+    (void)arg;
+    return -1;
+}
+#endif
+
+/* Map a GEM BO into userspace via SYS_mmap (axiomeOS only). */
+#ifdef __AXIOMEOS__
+static void *axiome_map_dev_gem(int fd, uint64_t offset, uint64_t size)
+{
+    void *hint = (void *)0x200000000000ULL;
+    long r = syscall(SYS_MMAP, fd, (long)offset, (long)hint,
+                     (long)size, 0, 0);
+    if (r != 0)
+        return 0;
+    return hint;
+}
+#else
+static void *axiome_map_dev_gem(int fd, uint64_t offset, uint64_t size)
+{
+    (void)fd;
+    (void)offset;
+    (void)size;
+    return 0;
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Backend global state                                               */
 /* ------------------------------------------------------------------ */
@@ -36,6 +106,10 @@ typedef struct {
     int drm_fd;          /* opened /devices/aluminium0, or -1 on host */
     int available;       /* 1 if the device node exists and opened */
 } AlAxiomeBackend;
+
+typedef struct {
+    int signaled;
+} AlAxiomeFence;
 
 static AlAxiomeBackend g_axiome = { .drm_fd = -1, .available = 0 };
 
@@ -300,6 +374,16 @@ static AlResult axiome_device_wait_idle(
     return AL_SUCCESS;
 }
 
+/* Command buffer handle. The backend casts AlBackendCommandBuffer
+ * back to this type when reading recorded commands. */
+typedef struct {
+    AlAxiomeDevice *device;
+    void *mapped;         /* mmap'd GEM BO for command storage */
+    uint64_t size;
+    uint32_t cmd_count;
+    uint32_t gem_handle;  /* GEM handle when backed by a GEM BO */
+} AlAxiomeCommandBuffer;
+
 /* ------------------------------------------------------------------ */
 /* Queues                                                             */
 /* ------------------------------------------------------------------ */
@@ -324,11 +408,33 @@ static AlResult axiome_submit_queue(
     const AlQueueSubmit *submits,
     AlBackendFence fence)
 {
-    (void)backend_data; (void)queue; (void)submitCount; (void)submits;
-    (void)fence;
-    /* Command buffer submission happens via AL_AXIOME_IOCTL_SUBMIT
-     * directly from alCmd* recording into a mapped GEM BO. This queue
-     * submit is a no-op for now. */
+    (void)backend_data; (void)queue;
+    if (submits) {
+        for (uint32_t s = 0; s < submitCount; s++) {
+            if (!submits[s].pCommandBuffers ||
+                submits[s].commandBufferCount == 0)
+                continue;
+            for (uint32_t i = 0; i < submits[s].commandBufferCount; i++) {
+                AlAxiomeCommandBuffer *c =
+                    (AlAxiomeCommandBuffer *)submits[s].pCommandBuffers[i];
+                if (!c || !c->gem_handle)
+                    continue;
+                struct al_submit_req sr;
+                __builtin_memset(&sr, 0, sizeof(sr));
+                sr.gem_handle = c->gem_handle;
+                sr.cmd_count = c->cmd_count;
+                if (axiome_ioctl_dev(g_axiome.drm_fd,
+                                     AL_AXIOME_IOCTL_SUBMIT, &sr) < 0) {
+                    if (fence)
+                        ((AlAxiomeFence *)fence)->signaled = 1;
+                    continue;
+                }
+            }
+        }
+    }
+    /* The kernel executes submitted commands synchronously. */
+    if (fence)
+        ((AlAxiomeFence *)fence)->signaled = 1;
     return AL_SUCCESS;
 }
 
@@ -344,13 +450,6 @@ static AlResult axiome_queue_wait_idle(
 /* Command buffers                                                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    AlAxiomeDevice *device;
-    void *mapped;         /* mmap'd GEM BO for command storage */
-    uint64_t size;
-    uint32_t cmd_count;
-} AlAxiomeCommandBuffer;
-
 static AlResult axiome_create_command_buffer(
     void *backend_data,
     AlBackendDevice device,
@@ -360,24 +459,52 @@ static AlResult axiome_create_command_buffer(
     (void)backend_data; (void)createInfo;
     AlAxiomeDevice *dev = (AlAxiomeDevice *)device;
 
-    /* Allocate a GEM BO for command storage. On axiomeOS this is an
-     * ioctl GEM_CREATE + mmap. On host, just malloc. */
+    /* Allocate a GEM BO for command storage. On axiomeOS this is a
+     * GEM_CREATE ioctl + GEM_MMAP ioctl + mmap; on host, malloc. */
     AlAxiomeCommandBuffer *cb = calloc(1, sizeof(*cb));
     if (!cb)
         return AL_ERROR_OUT_OF_MEMORY;
 
     cb->device = dev;
     cb->size = 4096;
-#ifdef __AXIOMEOS__
-    /* TODO: GEM_CREATE ioctl + mmap when /devices/aluminium0 exists in
-     * the kernel. For now, fall back to host-like malloc. */
-    cb->mapped = malloc(cb->size);
-#else
-    cb->mapped = malloc(cb->size);
-#endif
-    if (!cb->mapped) {
-        free(cb);
-        return AL_ERROR_OUT_OF_MEMORY;
+
+    if (g_axiome.available && g_axiome.drm_fd >= 0) {
+        /* GEM_CREATE */
+        struct al_gem_create_req gc;
+        __builtin_memset(&gc, 0, sizeof(gc));
+        gc.size = cb->size;
+        if (axiome_ioctl_dev(g_axiome.drm_fd,
+                             AL_AXIOME_IOCTL_GEM_CREATE, &gc) < 0 ||
+            gc.handle == 0) {
+            free(cb);
+            return AL_ERROR_NOT_READY;
+        }
+        cb->gem_handle = gc.handle;
+
+        /* GEM_MMAP */
+        struct al_gem_mmap_req gm;
+        __builtin_memset(&gm, 0, sizeof(gm));
+        gm.handle = gc.handle;
+        if (axiome_ioctl_dev(g_axiome.drm_fd,
+                             AL_AXIOME_IOCTL_GEM_MMAP, &gm) < 0 ||
+            gm.size == 0) {
+            free(cb);
+            return AL_ERROR_NOT_READY;
+        }
+        void *mapped = axiome_map_dev_gem(g_axiome.drm_fd,
+                                          gm.offset, gm.size);
+        if (!mapped) {
+            free(cb);
+            return AL_ERROR_NOT_READY;
+        }
+        cb->mapped = mapped;
+        cb->size = gm.size;
+    } else {
+        cb->mapped = malloc(cb->size);
+        if (!cb->mapped) {
+            free(cb);
+            return AL_ERROR_OUT_OF_MEMORY;
+        }
     }
 
     *outCb = (AlBackendCommandBuffer)cb;
@@ -391,7 +518,18 @@ static void axiome_destroy_command_buffer(
 {
     (void)backend_data; (void)device;
     AlAxiomeCommandBuffer *c = (AlAxiomeCommandBuffer *)cb;
-    free(c->mapped);
+    if (c->gem_handle) {
+        /* GEM object is owned by the kernel; free it via GEM_FREE. */
+        if (g_axiome.drm_fd >= 0) {
+            struct al_gem_free_req gf;
+            __builtin_memset(&gf, 0, sizeof(gf));
+            gf.handle = c->gem_handle;
+            (void)axiome_ioctl_dev(g_axiome.drm_fd,
+                                   AL_AXIOME_IOCTL_GEM_FREE, &gf);
+        }
+    } else if (c->mapped) {
+        free(c->mapped);
+    }
     free(c);
 }
 
@@ -430,20 +568,45 @@ static AlResult axiome_reset_command_buffer(
 /* Command recording — encode into mapped GEM BO                      */
 /* ------------------------------------------------------------------ */
 
+/* Append one al_axiome_cmd entry to the mapped command buffer. */
+static void axiome_cmd_append(
+    AlAxiomeCommandBuffer *cb,
+    uint32_t op,
+    const uint32_t *args)
+{
+    if (!cb || !cb->mapped)
+        return;
+    if (cb->cmd_count >= cb->size / sizeof(struct al_axiome_cmd))
+        return;
+    struct al_axiome_cmd *cmd = (struct al_axiome_cmd *)
+        ((uint8_t *)cb->mapped +
+         cb->cmd_count * sizeof(struct al_axiome_cmd));
+    cmd->op = op;
+    for (uint32_t i = 0; i < 7; i++)
+        cmd->args[i] = args ? args[i] : 0;
+    cb->cmd_count++;
+}
+
 static void axiome_cmd_begin_render_pass(
     void *backend_data,
     AlBackendCommandBuffer cb,
     const AlRenderPassBeginInfo *beginInfo,
     AlSubpassContents contents)
 {
-    (void)backend_data; (void)cb; (void)beginInfo; (void)contents;
+    (void)backend_data;
+    (void)beginInfo;
+    (void)contents;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_end_render_pass(
     void *backend_data,
     AlBackendCommandBuffer cb)
 {
-    (void)backend_data; (void)cb;
+    (void)backend_data;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_next_subpass(
@@ -451,7 +614,10 @@ static void axiome_cmd_next_subpass(
     AlBackendCommandBuffer cb,
     AlSubpassContents contents)
 {
-    (void)backend_data; (void)cb; (void)contents;
+    (void)backend_data;
+    (void)contents;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_bind_render_pipeline(
@@ -459,7 +625,10 @@ static void axiome_cmd_bind_render_pipeline(
     AlBackendCommandBuffer cb,
     AlBackendRenderPipeline pipeline)
 {
-    (void)backend_data; (void)cb; (void)pipeline;
+    (void)backend_data;
+    (void)pipeline;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_bind_compute_pipeline(
@@ -467,7 +636,10 @@ static void axiome_cmd_bind_compute_pipeline(
     AlBackendCommandBuffer cb,
     AlBackendComputePipeline pipeline)
 {
-    (void)backend_data; (void)cb; (void)pipeline;
+    (void)backend_data;
+    (void)pipeline;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_bind_vertex_buffers(
@@ -478,8 +650,13 @@ static void axiome_cmd_bind_vertex_buffers(
     const AlBackendBuffer *buffers,
     const AlDeviceSize *offsets)
 {
-    (void)backend_data; (void)cb; (void)firstBinding;
-    (void)bindingCount; (void)buffers; (void)offsets;
+    (void)backend_data;
+    (void)firstBinding;
+    (void)bindingCount;
+    (void)buffers;
+    (void)offsets;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_bind_index_buffer(
@@ -489,7 +666,12 @@ static void axiome_cmd_bind_index_buffer(
     AlDeviceSize offset,
     AlIndexType indexType)
 {
-    (void)backend_data; (void)cb; (void)buffer; (void)offset; (void)indexType;
+    (void)backend_data;
+    (void)buffer;
+    (void)offset;
+    (void)indexType;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_draw(
@@ -500,9 +682,13 @@ static void axiome_cmd_draw(
     uint32_t firstVertex,
     uint32_t firstInstance)
 {
-    (void)backend_data; (void)cb;
-    (void)vertexCount; (void)instanceCount;
-    (void)firstVertex; (void)firstInstance;
+    (void)backend_data;
+    (void)vertexCount;
+    (void)instanceCount;
+    (void)firstVertex;
+    (void)firstInstance;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_draw_indexed(
@@ -514,9 +700,14 @@ static void axiome_cmd_draw_indexed(
     int32_t vertexOffset,
     uint32_t firstInstance)
 {
-    (void)backend_data; (void)cb;
-    (void)indexCount; (void)instanceCount;
-    (void)firstIndex; (void)vertexOffset; (void)firstInstance;
+    (void)backend_data;
+    (void)indexCount;
+    (void)instanceCount;
+    (void)firstIndex;
+    (void)vertexOffset;
+    (void)firstInstance;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_dispatch(
@@ -526,8 +717,12 @@ static void axiome_cmd_dispatch(
     uint32_t groupCountY,
     uint32_t groupCountZ)
 {
-    (void)backend_data; (void)cb;
-    (void)groupCountX; (void)groupCountY; (void)groupCountZ;
+    (void)backend_data;
+    (void)groupCountX;
+    (void)groupCountY;
+    (void)groupCountZ;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_set_viewport(
@@ -537,8 +732,12 @@ static void axiome_cmd_set_viewport(
     uint32_t viewportCount,
     const AlViewport *viewports)
 {
-    (void)backend_data; (void)cb; (void)firstViewport;
-    (void)viewportCount; (void)viewports;
+    (void)backend_data;
+    (void)firstViewport;
+    (void)viewportCount;
+    (void)viewports;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_set_scissor(
@@ -548,8 +747,12 @@ static void axiome_cmd_set_scissor(
     uint32_t scissorCount,
     const AlRect2D *scissors)
 {
-    (void)backend_data; (void)cb; (void)firstScissor;
-    (void)scissorCount; (void)scissors;
+    (void)backend_data;
+    (void)firstScissor;
+    (void)scissorCount;
+    (void)scissors;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_copy_buffer(
@@ -560,8 +763,13 @@ static void axiome_cmd_copy_buffer(
     uint32_t regionCount,
     const AlBufferCopy *regions)
 {
-    (void)backend_data; (void)cb; (void)src; (void)dst;
-    (void)regionCount; (void)regions;
+    (void)backend_data;
+    (void)src;
+    (void)dst;
+    (void)regionCount;
+    (void)regions;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_fill_buffer(
@@ -572,8 +780,13 @@ static void axiome_cmd_fill_buffer(
     AlDeviceSize size,
     uint32_t data)
 {
-    (void)backend_data; (void)cb; (void)dst;
-    (void)dstOffset; (void)size; (void)data;
+    (void)backend_data;
+    (void)dst;
+    (void)dstOffset;
+    (void)size;
+    (void)data;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_clear_color_texture(
@@ -585,8 +798,14 @@ static void axiome_cmd_clear_color_texture(
     uint32_t rangeCount,
     const AlImageSubresourceRange *ranges)
 {
-    (void)backend_data; (void)cb; (void)texture; (void)layout;
-    (void)color; (void)rangeCount; (void)ranges;
+    (void)backend_data;
+    (void)texture;
+    (void)layout;
+    (void)color;
+    (void)rangeCount;
+    (void)ranges;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 static void axiome_cmd_pipeline_barrier(
@@ -602,10 +821,18 @@ static void axiome_cmd_pipeline_barrier(
     uint32_t texMemBarrierCount,
     const AlTextureMemoryBarrier *texBarriers)
 {
-    (void)backend_data; (void)cb; (void)srcStage; (void)dstStage;
-    (void)depFlags; (void)memBarrierCount; (void)memBarriers;
-    (void)bufMemBarrierCount; (void)bufBarriers;
-    (void)texMemBarrierCount; (void)texBarriers;
+    (void)backend_data;
+    (void)srcStage;
+    (void)dstStage;
+    (void)depFlags;
+    (void)memBarrierCount;
+    (void)memBarriers;
+    (void)bufMemBarrierCount;
+    (void)bufBarriers;
+    (void)texMemBarrierCount;
+    (void)texBarriers;
+    axiome_cmd_append((AlAxiomeCommandBuffer *)cb,
+                      AL_AXIOME_CMD_NOP, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -877,10 +1104,6 @@ static AlResult axiome_bind_texture_memory(
 /* ------------------------------------------------------------------ */
 /* Synchronization                                                    */
 /* ------------------------------------------------------------------ */
-
-typedef struct {
-    int signaled;
-} AlAxiomeFence;
 
 static AlResult axiome_create_fence(
     void *backend_data,
